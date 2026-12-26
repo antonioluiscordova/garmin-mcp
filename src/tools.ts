@@ -77,7 +77,56 @@ const TREND = {
   weight: (s: string, e: string) => ({ path: `/weight-service/weight/range/${s}/${e}`, query: { includeAll: true } }),
 } as const;
 
-export function buildServer(env: GarminEnv): McpServer {
+// ---------------------------------------------------------------------------
+// Planned workouts, through intervals.icu (which uploads them to Garmin Connect)
+// ---------------------------------------------------------------------------
+
+const INTERVALS_URL = "https://intervals.icu/api/v1/athlete/0"; // 0 = the owner of the API key
+type IntervalsEnv = GarminEnv & { INTERVALS_API_KEY?: string };
+
+async function intervals(env: IntervalsEnv, method: "GET" | "POST" | "DELETE", path: string, body?: unknown): Promise<any> {
+  const key = env.INTERVALS_API_KEY?.trim();
+  if (!key) throw new Error("The INTERVALS_API_KEY secret is not set on the Worker. Create the key in intervals.icu > Settings > Developer Settings.");
+  const res = await fetch(INTERVALS_URL + path, {
+    method,
+    headers: {
+      Accept: "application/json",
+      Authorization: `Basic ${btoa(`API_KEY:${key}`)}`,
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const raw = await res.text();
+  if (res.status === 401 || res.status === 403) throw new Error("intervals.icu rejected the API key. Check the INTERVALS_API_KEY secret.");
+  if (!res.ok) throw new Error(`intervals.icu answered ${res.status} for ${method} ${path}. ${raw.slice(0, 300)}`);
+  return raw.trim() ? JSON.parse(raw) : null;
+}
+
+const isoDay = (offset: number) => new Date(Date.now() + offset * 86_400_000).toISOString().slice(0, 10);
+
+function planned(e: Record<string, any>) {
+  return {
+    eventId: e.id,
+    date: String(e.start_date_local ?? "").slice(0, 10),
+    type: e.type,
+    name: e.name,
+    durationMin: typeof e.moving_time === "number" ? Math.round(e.moving_time / 60) : undefined,
+    load: e.icu_training_load ?? undefined,
+    done: e.paired_activity_id != null,
+    steps: e.description ?? undefined,
+  };
+}
+
+/** Step lines ("- 10m ...") that Garmin would get without a usable run target. */
+function runStepsWithoutTarget(steps: string): string[] {
+  return steps
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("-") && !/\b(HR|LTHR|Pace)\b/i.test(l));
+}
+
+export function buildServer(env: IntervalsEnv): McpServer {
   const server = new McpServer({ name: "garmin-personal", version: "1.0.0" });
 
   server.registerTool(
@@ -222,6 +271,93 @@ export function buildServer(env: GarminEnv): McpServer {
     async ({ path, query }) => {
       try {
         return text((await garminGet(env, path, query ?? {})) ?? "No data (empty response).");
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "workout_create",
+    {
+      title: "Send a planned workout to Garmin",
+      description: [
+        "Creates ONE planned workout in the athlete's intervals.icu calendar, which uploads it to Garmin Connect and the watch (intervals.icu sends about the next 7 days).",
+        "Show the athlete the full workout and get a clear yes before calling this.",
+        "Steps use intervals.icu text: one step per line starting with '- ', a duration (10m, 30s, 1m30) or distance (1km, 400mtr), then a target.",
+        "NOTE: 'm' means minutes, 'mtr' means metres.",
+        "Run steps need a heart rate or pace target: '- 10m Z2 HR', '- 4m 95-100% LTHR', '- 1km 5:30-5:40/km Pace'. A bare 'Z2' or '%' means power.",
+        "Repeats: a line '4x', its steps below it, and an EMPTY line before and after the block.",
+        "Example:\nWarmup\n- 12m Z2 HR\n\n4x\n- 4m Z4 HR\n- 2m Z1 HR\n\nCooldown\n- 10m Z1 HR",
+      ].join("\n"),
+      inputSchema: {
+        date: dateSchema.describe("Day of the workout, athlete local"),
+        sport: z.enum(["Run", "Ride", "Swim", "WeightTraining"]).default("Run"),
+        name: z.string().min(1).max(80),
+        steps: z.string().min(1).max(5000).describe("The workout in intervals.icu text format"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async ({ date, sport, name, steps }) => {
+      try {
+        if (date < isoDay(-1)) throw new Error(`${date} is in the past.`);
+        if (sport === "Run") {
+          const bad = runStepsWithoutTarget(steps);
+          if (bad.length) throw new Error(`Nothing was created. These run steps need an HR or Pace target: ${bad.join(" | ")}`);
+        }
+        const e = await intervals(env, "POST", "/events", {
+          category: "WORKOUT",
+          start_date_local: `${date}T00:00:00`,
+          type: sport,
+          name,
+          description: steps,
+        });
+        const parsed = Array.isArray(e?.workout_doc?.steps) && e.workout_doc.steps.length > 0;
+        return text({
+          created: planned(e),
+          warning: parsed || sport === "WeightTraining" ? undefined : "intervals.icu did not report structured steps. Check the workout in its calendar.",
+          next: "Tell the athlete to sync the watch and to check the targets there.",
+        });
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "workout_list_planned",
+    {
+      title: "List planned workouts",
+      description: "Planned workouts in the intervals.icu calendar, by default from today to 14 days ahead. Check it before you create workouts, to avoid duplicates.",
+      inputSchema: { start_date: dateSchema.optional(), end_date: dateSchema.optional() },
+      annotations: readOnly,
+    },
+    async ({ start_date, end_date }) => {
+      try {
+        const q = new URLSearchParams({ oldest: start_date ?? isoDay(-1), newest: end_date ?? isoDay(14), category: "WORKOUT" });
+        const list = await intervals(env, "GET", `/events?${q}`);
+        return text((Array.isArray(list) ? list : []).filter((e) => e.category === "WORKOUT").map(planned));
+      } catch (e) {
+        return fail(e);
+      }
+    },
+  );
+
+  server.registerTool(
+    "workout_delete_planned",
+    {
+      title: "Delete a planned workout",
+      description: "Deletes one planned workout, by eventId from workout_list_planned. Only future or today's workouts that are not done. Get a clear yes from the athlete first. To change a workout, delete it and create it again.",
+      inputSchema: { event_id: z.number().int().positive() },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    },
+    async ({ event_id }) => {
+      try {
+        const e = await intervals(env, "GET", `/events/${event_id}`);
+        const p = planned(e ?? {});
+        if (e?.category !== "WORKOUT" || p.done || p.date < isoDay(-1)) throw new Error("Nothing was deleted: only planned workouts that are not done or past can be deleted.");
+        await intervals(env, "DELETE", `/events/${event_id}`);
+        return text({ deleted: p });
       } catch (e) {
         return fail(e);
       }
